@@ -36,10 +36,10 @@ jobs:
 
       - run: npm run build
 
+      # No separate wait step: deep-smoke waits up to startupTimeoutMs (30 s by
+      # default) for the server to answer, and exits 3 if it never does.
       - name: Start the production build
-        run: |
-          npm run preview -- --port 4173 &
-          npx wait-on http://localhost:4173 --timeout 60000
+        run: npm run preview -- --port 4173 &
 
       - name: Crawl every route, as every persona
         run: npx deep-smoke --level=3 --url=http://localhost:4173

@@ -18,6 +18,8 @@ import {
   checkAuthInvariant,
   classifyResponse,
   evaluateRoute,
+  isBlankScreen,
+  isProtectedPath,
   matchesPrefix,
   normalisePath,
 } from './assertions.js';
@@ -26,6 +28,7 @@ import { applyAuth, contextOptionsFor } from './auth/index.js';
 import { buildPlan, UNKNOWN_ROUTE_CHECK_OVERRIDES } from './levels.js';
 import { launchBrowser, loadPlaywright } from './browser.js';
 import { ConfigError, EnvironmentError } from './errors.js';
+import { waitForServer } from './readiness.js';
 
 /**
  * Segments replaced when computing a route's identity.
@@ -147,6 +150,110 @@ async function probeDom(page, boundary) {
 }
 
 /**
+ * Measures, inside the page, the two layout failures a person notices first.
+ *
+ * Runs as one evaluation so the numbers describe one moment. Deliberate
+ * clipping is left alone: anything marked `aria-hidden` or inside an element
+ * carrying `data-visual-clipping-allow`, form controls, media, editable
+ * regions, screen-reader-only text, line clamps and text truncated with an
+ * ellipsis, which are all ways of hiding overflow on purpose.
+ *
+ * @param {PlaywrightPage} page Page to measure.
+ * @returns {Promise<{horizontalOverflow: {scrollWidth: number, viewportWidth: number}|null, clipped: {element: string, visible: string, needed: string}[]}>} Reading.
+ */
+async function probeLayout(page) {
+  return page.evaluate(() => {
+    const MAX_CLIPPED = 12;
+    const describe = (element) => {
+      const id = element.id ? `#${element.id}` : '';
+      const classes = [...element.classList].slice(0, 3).map((name) => `.${name}`).join('');
+      return `${element.tagName.toLowerCase()}${id}${classes}`;
+    };
+    const root = document.documentElement;
+    const horizontalOverflow = root.scrollWidth > window.innerWidth + 2
+      ? { scrollWidth: root.scrollWidth, viewportWidth: window.innerWidth }
+      : null;
+    const clipped = [];
+    for (const element of document.querySelectorAll('body *')) {
+      if (clipped.length >= MAX_CLIPPED) break;
+      if (!(element instanceof HTMLElement)) continue;
+      if (element.closest('[aria-hidden="true"], [data-visual-clipping-allow]')) continue;
+      if (/^(INPUT|TEXTAREA|SELECT|CANVAS|VIDEO|IFRAME)$/.test(element.tagName) || element.isContentEditable) continue;
+      const style = getComputedStyle(element);
+      if (style.display === 'none' || style.visibility === 'hidden') continue;
+      const screenReaderOnly = style.position === 'absolute' &&
+        element.clientWidth <= 1 && element.clientHeight <= 1 &&
+        (style.clip !== 'auto' || (style.clipPath && style.clipPath !== 'none'));
+      if (screenReaderOnly) continue;
+      const clipsX = /hidden|clip/.test(style.overflowX);
+      const clipsY = /hidden|clip/.test(style.overflowY);
+      if (!clipsX && !clipsY) continue;
+      if (style.webkitLineClamp && style.webkitLineClamp !== 'none') continue;
+      if (style.textOverflow === 'ellipsis') continue;
+      const hiddenX = clipsX && element.scrollWidth > element.clientWidth + 2;
+      const hiddenY = clipsY && element.scrollHeight > element.clientHeight + 2;
+      if (!hiddenX && !hiddenY) continue;
+      if (!(element.innerText || '').trim() && element.children.length === 0) continue;
+      clipped.push({
+        element: describe(element),
+        visible: `${element.clientWidth}x${element.clientHeight}`,
+        needed: `${element.scrollWidth}x${element.scrollHeight}`,
+      });
+    }
+    return { horizontalOverflow, clipped };
+  });
+}
+
+/**
+ * Measures the layout at every configured viewport, then restores the crawl's own.
+ *
+ * A measurement that fails because the page navigated underneath it (a
+ * client-side redirect landing mid-probe) is retried once on the settled page;
+ * a second failure is reported as a layout failure, because "we could not look"
+ * must never read as "it looked fine".
+ *
+ * @param {PlaywrightPage} page Page to measure.
+ * @param {{name: string, width: number, height: number}[]} viewports Viewports to measure at.
+ * @param {{width: number, height: number}} restore Viewport to leave the page at.
+ * @returns {Promise<import('./assertions.js').LayoutReading[]>} One reading per viewport.
+ */
+async function measureLayout(page, viewports, restore) {
+  const readings = [];
+  for (const viewport of viewports) {
+    const reading = { viewport: viewport.name, width: viewport.width, height: viewport.height, horizontalOverflow: null, clipped: [], error: null };
+    try {
+      await page.setViewportSize({ width: viewport.width, height: viewport.height });
+      await page.waitForTimeout(80);
+      Object.assign(reading, await probeLayout(page));
+    } catch (first) {
+      try {
+        await page.waitForLoadState('domcontentloaded', { timeout: 3_000 }).catch(() => {});
+        await page.waitForTimeout(250);
+        Object.assign(reading, await probeLayout(page));
+      } catch (second) {
+        reading.error = second instanceof Error ? second.message : String(second ?? first);
+      }
+    }
+    readings.push(reading);
+  }
+  await page.setViewportSize(restore).catch(() => {});
+  return readings;
+}
+
+/**
+ * Waits for the configured pause before a navigation.
+ *
+ * Some servers rate-limit a burst of page loads from one client, and a crawl is
+ * exactly such a burst. A pause turns the resulting 429s back into page loads.
+ *
+ * @param {number} ms Milliseconds; 0 returns at once.
+ * @returns {Promise<void>} Resolves after the pause.
+ */
+function pauseBeforeNavigation(ms) {
+  return ms > 0 ? new Promise((resolve) => setTimeout(resolve, ms)) : Promise.resolve();
+}
+
+/**
  * Waits until the page has something on it, or gives up quietly.
  *
  * Network idle is not used as the readiness signal: an app with polling, a live
@@ -196,9 +303,11 @@ async function waitForContent(page, readySelector, timeout) {
  * @param {string} options.navPath Concrete path to navigate.
  * @param {Record<string, any>} options.config Loaded config.
  * @param {RegExp[]} options.ignoreUrlPatterns Responses to disregard.
+ * @param {{name: string, width: number, height: number}[]|null} [options.layoutViewports] Viewports to
+ *   measure the layout at, or null to skip the layout measurement.
  * @returns {Promise<import('./assertions.js').RouteObservation>} What happened.
  */
-export async function visitRoute(page, { baseUrl, route, navPath, config, ignoreUrlPatterns }) {
+export async function visitRoute(page, { baseUrl, route, navPath, config, ignoreUrlPatterns, layoutViewports = null }) {
   const consoleMessages = [];
   const pageErrors = [];
   const failedResponses = [];
@@ -230,6 +339,7 @@ export async function visitRoute(page, { baseUrl, route, navPath, config, ignore
 
   let navigationError = null;
   let documentStatus = null;
+  await pauseBeforeNavigation(config.navigationDelayMs ?? 0);
   try {
     const response = await page.goto(baseUrl + navPath, {
       waitUntil: 'domcontentloaded',
@@ -265,6 +375,12 @@ export async function visitRoute(page, { baseUrl, route, navPath, config, ignore
     }
   }
 
+  // An empty page has no layout to judge, and the blank-screen check already
+  // reports it; measuring it four times would only make a broken route slower.
+  const layout = layoutViewports && layoutViewports.length > 0 && !isBlankScreen(dom)
+    ? await measureLayout(page, layoutViewports, config.browser.viewport)
+    : undefined;
+
   const finalPath = safePath(page, navPath);
 
   page.off('console', onConsole);
@@ -281,6 +397,7 @@ export async function visitRoute(page, { baseUrl, route, navPath, config, ignore
     consoleMessages,
     failedResponses,
     dom,
+    ...(layout ? { layout } : {}),
   };
 }
 
@@ -334,6 +451,7 @@ export async function crawlPersona({ browser, persona, plan, discoveryDepth, con
 
   const context = await browser.newContext({
     viewport: config.browser.viewport,
+    ignoreHTTPSErrors: config.browser.ignoreHTTPSErrors === true,
     ...contextOptionsFor(persona.auth, baseDir),
   });
 
@@ -397,8 +515,9 @@ export async function crawlPersona({ browser, persona, plan, discoveryDepth, con
 
       const navPath = entry.probe ? entry.path : concreteByPattern.get(entry.pattern) ?? entry.path;
       const checks = entry.probe ? { ...config.checks, ...UNKNOWN_ROUTE_CHECK_OVERRIDES } : config.checks;
+      const layoutViewports = checks.layout !== false ? config.layout.viewports : null;
 
-      let attempt = await runVisit({ context, baseUrl, entry, navPath, config, ignoreUrlPatterns });
+      let attempt = await runVisit({ context, baseUrl, entry, navPath, config, ignoreUrlPatterns, layoutViewports });
       let verdict = evaluateRoute(attempt.observation, {
         checks,
         consoleSeverities,
@@ -413,7 +532,7 @@ export async function crawlPersona({ browser, persona, plan, discoveryDepth, con
       // that does not is a slow chunk or a lost race, and failing a merge on it
       // is how a gate loses its credibility.
       if (!verdict.ok && config.retryFailedRoutes) {
-        const retry = await runVisit({ context, baseUrl, entry, navPath, config, ignoreUrlPatterns });
+        const retry = await runVisit({ context, baseUrl, entry, navPath, config, ignoreUrlPatterns, layoutViewports });
         const retryVerdict = evaluateRoute(retry.observation, {
           checks,
           consoleSeverities,
@@ -441,17 +560,27 @@ export async function crawlPersona({ browser, persona, plan, discoveryDepth, con
         ok: verdict.ok,
         flaky,
         durationMs: Math.round(attempt.durationMs),
+        layoutViewports: (attempt.observation.layout ?? [])
+          .filter((reading) => !reading.error)
+          .map((reading) => reading.viewport),
         failures: verdict.failures,
       });
       log(`${verdict.ok ? 'ok  ' : 'FAIL'} [${persona.id}] ${entry.pattern}${flaky ? ' (passed on retry)' : ''}`);
 
-      const invariant = checkAuthInvariant({
-        authenticated: persona.authenticated,
-        route: entry.pattern,
-        finalPath: attempt.observation.finalPath,
-        protectedPrefixes: config.protectedPrefixes,
-        publicRoutes: config.publicRoutes,
-      });
+      // The same switch governs this check and the level 3 probes: an app that shows its
+      // sign-in form at the protected URL itself has no redirect to observe, and turning
+      // the check off must silence it at every level.
+      const invariant =
+        config.checks?.authRedirects === false
+          ? null
+          : checkAuthInvariant({
+              authenticated: persona.authenticated,
+              route: entry.pattern,
+              finalPath: attempt.observation.finalPath,
+              protectedPrefixes: config.protectedPrefixes,
+              publicRoutes: config.publicRoutes,
+              loginRoutes: config.loginRoutes,
+            });
       if (invariant) {
         report.invariants.push({ persona: persona.id, route: entry.pattern, source: 'crawl', ...invariant });
       }
@@ -476,7 +605,11 @@ export async function crawlPersona({ browser, persona, plan, discoveryDepth, con
     // failing test: the crawl never got far enough to make a claim about the app.
     // Reporting it as a broken page would be exactly the over-claiming this tool
     // exists to prevent, so it is allowed to abort the run with its own exit code.
-    if (cause instanceof EnvironmentError) throw cause;
+    // A persona whose sign-in is misconfigured (a module file that does not
+    // exist, a module without the named function, a storage state file that is
+    // missing) is the same kind of mistake as a bad flag: nothing about the app
+    // was learned, and the fix is in the configuration, so it exits 2 as well.
+    if (cause instanceof EnvironmentError || cause instanceof ConfigError) throw cause;
     report.error = cause instanceof Error ? cause.message : String(cause);
   } finally {
     await context.close().catch(() => {});
@@ -495,12 +628,12 @@ export async function crawlPersona({ browser, persona, plan, discoveryDepth, con
  * @param {object} input Visit input.
  * @returns {Promise<{observation: import('./assertions.js').RouteObservation, links: {pattern: string, path: string}[], durationMs: number}>} Visit outcome.
  */
-async function runVisit({ context, baseUrl, entry, navPath, config, ignoreUrlPatterns }) {
+async function runVisit({ context, baseUrl, entry, navPath, config, ignoreUrlPatterns, layoutViewports = null }) {
   const page = await context.newPage();
   const started = performance.now();
   try {
     const observation = await withDeadline(
-      visitRoute(page, { baseUrl, route: entry.pattern, navPath, config, ignoreUrlPatterns }),
+      visitRoute(page, { baseUrl, route: entry.pattern, navPath, config, ignoreUrlPatterns, layoutViewports }),
       config.routeTimeoutMs,
       `route deadline exceeded after ${config.routeTimeoutMs} ms`,
     );
@@ -553,6 +686,7 @@ export async function probeAuthInvariants({ browser, persona, report, config, ba
 
   const context = await browser.newContext({
     viewport: config.browser.viewport,
+    ignoreHTTPSErrors: config.browser.ignoreHTTPSErrors === true,
     ...contextOptionsFor(persona.auth, baseDir),
   });
   try {
@@ -567,6 +701,7 @@ export async function probeAuthInvariants({ browser, persona, report, config, ba
       const probe = await context.newPage();
       let finalPath = route;
       try {
+        await pauseBeforeNavigation(config.navigationDelayMs ?? 0);
         await probe.goto(baseUrl + route, { waitUntil: 'domcontentloaded', timeout: config.navigationTimeoutMs });
         // A redirect decided in the browser happens after the document loads, so
         // the URL has to be given a moment to stop moving before it is read.
@@ -586,6 +721,7 @@ export async function probeAuthInvariants({ browser, persona, report, config, ba
         finalPath,
         protectedPrefixes: config.protectedPrefixes,
         publicRoutes: config.publicRoutes,
+        loginRoutes: config.loginRoutes,
       });
       if (invariant) {
         report.invariants.push({ persona: persona.id, route, source: 'probe', ...invariant });
@@ -607,22 +743,73 @@ export async function probeAuthInvariants({ browser, persona, report, config, ba
  *
  * @param {object} report Persona report.
  * @param {string[]} protectedPrefixes Protected route prefixes.
+ * @param {string[]} [loginRoutes] Sign-in routes, which never count as the protected area.
  * @returns {string|null} Failure message, or null when the session clearly worked.
  */
-export function detectAuthenticationNotEngaged(report, protectedPrefixes) {
+export function detectAuthenticationNotEngaged(report, protectedPrefixes, loginRoutes = []) {
   if (!report.persona.authenticated || protectedPrefixes.length === 0) return null;
-  const attempted = report.results.filter((result) =>
-    protectedPrefixes.some((prefix) => matchesPrefix(result.route, prefix)),
-  );
+  const attempted = report.results.filter((result) => isProtectedPath(result.route, protectedPrefixes, loginRoutes));
   if (attempted.length === 0) return null;
-  const engaged = attempted.some((result) =>
-    protectedPrefixes.some((prefix) => matchesPrefix(result.finalPath, prefix)),
-  );
+  const engaged = attempted.some((result) => isProtectedPath(result.finalPath, protectedPrefixes, loginRoutes));
   if (engaged) return null;
   return (
     `persona "${report.persona.id}" never reached the protected area: all ${attempted.length} protected ` +
     'route(s) redirected away. The crawl tested the signed-out experience, not this persona. ' +
     'Check the auth strategy for this persona.'
+  );
+}
+
+/**
+ * Refuses a plan in which a persona has nothing to visit.
+ *
+ * A persona whose every seed matches `ignoreRoutes`, or that has no seed at all,
+ * would crawl nothing, and a crawl of nothing passes: zero routes visited, zero
+ * failed. A run that looked at nothing must never read as a run that found
+ * nothing wrong, so the conflict stops the run as a configuration error, before
+ * a browser is started.
+ *
+ * @param {{personas: {persona: {id: string}, seeds: string[]}[]}} plan Run plan.
+ * @param {string[]} ignoreRoutes Ignore entries from the config.
+ * @param {string[]} only Routes given to `--only`.
+ * @returns {void}
+ * @throws {ConfigError} When a persona has no route left to visit.
+ */
+export function assertSomethingToVisit(plan, ignoreRoutes, only) {
+  for (const planned of plan.personas) {
+    const source = only.length > 0 ? '--only' : `the routes and seeds of persona "${planned.persona.id}"`;
+    if (planned.seeds.length === 0) {
+      throw new ConfigError(`Nothing to visit: ${source} name no route. Add at least one to "routes".`);
+    }
+    if (planned.seeds.every((path) => shouldIgnoreRoute(path, ignoreRoutes))) {
+      throw new ConfigError(
+        `Nothing to visit: every route in ${source} matches ignoreRoutes (${ignoreRoutes.join(', ')}). ` +
+          'Take the route out of ignoreRoutes, or choose routes that are not ignored.',
+      );
+    }
+  }
+}
+
+/**
+ * Refuses a level 3 run that cannot check the rule its protected prefixes declare.
+ *
+ * Level 3 promises that a signed-out visitor is sent away from every route under
+ * `protectedPrefixes`. A personas list replaces the default anonymous visitor,
+ * so a list with signed-in personas only would crawl the protected area, never
+ * test the guard, and still pass as the gate. That is a configuration mistake,
+ * reported before a browser is started.
+ *
+ * @param {{requireAuthInvariants: boolean, personas: {persona: {id: string, authenticated?: boolean}}[]}} plan Run plan.
+ * @param {Record<string, any>} config Loaded config.
+ * @returns {void}
+ * @throws {ConfigError} When no planned persona is signed out.
+ */
+export function assertAuthRulesCheckable(plan, config) {
+  if (!plan.requireAuthInvariants || config.checks?.authRedirects === false) return;
+  if ((config.protectedPrefixes ?? []).length === 0) return;
+  if (plan.personas.some((planned) => planned.persona.authenticated !== true)) return;
+  throw new ConfigError(
+    'Level 3 checks that a signed-out visitor is sent away from protectedPrefixes, and every persona in this run is signed in. ' +
+      'A personas list replaces the default visitor: add { "id": "anonymous" } to it.',
   );
 }
 
@@ -645,6 +832,8 @@ export async function runSmoke({ config, personas, level, only = [], baseDir = p
     throw new ConfigError('No target URL. Pass --url=http://localhost:3000 or set "baseUrl" in your config file.');
   }
   const plan = buildPlan({ level, config, personas, only });
+  assertSomethingToVisit(plan, config.ignoreRoutes, only);
+  assertAuthRulesCheckable(plan, config);
   const runtime = playwright ?? (await loadPlaywright());
   const browser = await launchBrowser({ playwright: runtime, browser: config.browser, log });
   const startedAt = new Date();
@@ -652,6 +841,14 @@ export async function runSmoke({ config, personas, level, only = [], baseDir = p
   const personaReports = [];
 
   try {
+    await waitForServer({
+      browser,
+      baseUrl: config.baseUrl,
+      timeoutMs: config.startupTimeoutMs,
+      ignoreHTTPSErrors: config.browser.ignoreHTTPSErrors === true,
+      log,
+    });
+
     for (const planned of plan.personas) {
       log(`crawling as ${planned.persona.id}`);
       const report = await crawlPersona({
@@ -682,7 +879,7 @@ export async function runSmoke({ config, personas, level, only = [], baseDir = p
       }
 
       if (!report.error) {
-        const notEngaged = detectAuthenticationNotEngaged(report, config.protectedPrefixes);
+        const notEngaged = detectAuthenticationNotEngaged(report, config.protectedPrefixes, config.loginRoutes);
         if (notEngaged) report.error = notEngaged;
       }
 

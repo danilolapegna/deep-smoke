@@ -9,6 +9,8 @@ import {
   evaluateRoute,
   isBlankScreen,
   isErrorBoundary,
+  isProtectedPath,
+  layoutProblems,
 } from '../src/assertions.js';
 import { DEFAULT_CONFIG, compilePatterns, severityFilter } from '../src/config.js';
 
@@ -245,9 +247,65 @@ describe('evaluateRoute', () => {
         brokenAssets: false,
         consoleErrors: false,
         authRedirects: false,
+        layout: false,
       },
     };
     assert.equal(evaluateRoute(broken, allOff).ok, true);
+  });
+
+  it('reports a page that scrolls sideways on a phone', () => {
+    const verdict = evaluateRoute(observation({ layout: [reading({ horizontalOverflow: { scrollWidth: 480, viewportWidth: 375 } })] }), OPTIONS);
+    assert.deepEqual(checksOf(verdict), [CHECKS.LAYOUT]);
+    assert.match(verdict.failures[0].message, /mobile 375x812 the page scrolls sideways: it is 480px wide/);
+  });
+
+  it('does not judge the layout of a page that rendered nothing', () => {
+    const verdict = evaluateRoute(
+      observation({
+        dom: { elementCount: 0, textLength: 0, boundaryByText: false, boundaryBySelector: false },
+        layout: [reading({ horizontalOverflow: { scrollWidth: 480, viewportWidth: 375 } })],
+      }),
+      OPTIONS,
+    );
+    assert.deepEqual(checksOf(verdict), [CHECKS.BLANK_SCREEN]);
+  });
+
+  it('passes a layout that fits at every viewport, and a route measured with the check off', () => {
+    assert.equal(evaluateRoute(observation({ layout: [reading(), reading({ viewport: 'desktop', width: 1440, height: 1000 })] }), OPTIONS).ok, true);
+    const off = { ...OPTIONS, checks: { ...OPTIONS.checks, layout: false } };
+    assert.equal(evaluateRoute(observation({ layout: [reading({ error: 'Execution context was destroyed' })] }), off).ok, true);
+  });
+});
+
+/**
+ * A layout reading at one viewport, healthy unless told otherwise.
+ *
+ * @param {object} [overrides] Fields to replace.
+ * @returns {import('../src/assertions.js').LayoutReading} Reading.
+ */
+function reading(overrides = {}) {
+  return { viewport: 'mobile', width: 375, height: 812, horizontalOverflow: null, clipped: [], error: null, ...overrides };
+}
+
+describe('layoutProblems', () => {
+  it('names the element whose content is cut off, with what shows and what it needs', () => {
+    const problems = layoutProblems([reading({ clipped: [{ element: 'div.hero', visible: '375x400', needed: '475x400' }] })]);
+    assert.deepEqual(problems, ['at mobile 375x812 content is cut off in div.hero (375x400 visible, 475x400 needed)']);
+  });
+
+  it('reports a viewport it could not measure instead of passing it', () => {
+    const problems = layoutProblems([reading({ error: 'Execution context was destroyed\nmore detail' })]);
+    assert.deepEqual(problems, ['could not measure the layout at mobile 375x812: Execution context was destroyed']);
+  });
+
+  it('keeps viewport order, so the narrowest failure is the headline', () => {
+    const problems = layoutProblems([
+      reading({ horizontalOverflow: { scrollWidth: 400, viewportWidth: 375 } }),
+      reading({ viewport: 'tablet', width: 768, height: 1024, clipped: [{ element: 'nav', visible: '700x40', needed: '900x40' }] }),
+    ]);
+    assert.equal(problems.length, 2);
+    assert.match(problems[0], /^at mobile/);
+    assert.match(problems[1], /^at tablet/);
   });
 });
 
@@ -289,5 +347,32 @@ describe('checkAuthInvariant', () => {
 
   it('returns null when no invariant applies', () => {
     assert.equal(checkAuthInvariant({ authenticated: false, route: '/about', finalPath: '/about', ...config }), null);
+  });
+
+  describe('an app where every page is behind the login', () => {
+    const everything = { protectedPrefixes: ['/'], publicRoutes: [], loginRoutes: ['/login'] };
+
+    it('accepts the redirect to the sign-in page as the guard working', () => {
+      const verdict = checkAuthInvariant({ authenticated: false, route: '/dashboard', finalPath: '/login', ...everything });
+      assert.equal(verdict.ok, true);
+    });
+
+    it('still fails a protected page that renders for an anonymous visitor', () => {
+      const verdict = checkAuthInvariant({ authenticated: false, route: '/dashboard', finalPath: '/dashboard', ...everything });
+      assert.equal(verdict.ok, false);
+    });
+
+    it('does not treat the sign-in page itself as protected', () => {
+      assert.equal(checkAuthInvariant({ authenticated: false, route: '/login', finalPath: '/login', ...everything }), null);
+    });
+  });
+});
+
+describe('isProtectedPath', () => {
+  it('carves sign-in routes, and what is under them, out of the protected prefixes', () => {
+    assert.equal(isProtectedPath('/app/orders', ['/app']), true);
+    assert.equal(isProtectedPath('/login', ['/'], ['/login']), false);
+    assert.equal(isProtectedPath('/login/callback', ['/'], ['/login']), false);
+    assert.equal(isProtectedPath('/login-help', ['/'], ['/login']), true, 'a prefix matches whole segments only');
   });
 });

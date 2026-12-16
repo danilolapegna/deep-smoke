@@ -21,7 +21,7 @@
         "submitSelector": "button[type='submit']",
         "username": "env:SMOKE_MEMBER_EMAIL",
         "password": "env:SMOKE_MEMBER_PASSWORD",
-        "_credentials": "Any string field may be written as env:VARIABLE_NAME. Only the variable name is ever printed, so a failing run never leaks a password into a build log.",
+        "_credentials": "In the form strategy, username and password may be written as env:VARIABLE_NAME. Only the variable name is ever printed, so a failing run never leaks a password into a build log.",
         "waitForSelector": "[data-user-menu]",
         "_waitForSelector": "Something that only exists once signed in. Without it, deep-smoke waits for the URL to leave loginPath, which works but is less precise.",
         "timeoutMs": 20000

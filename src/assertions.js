@@ -39,6 +39,20 @@
  * @property {{type: string, text: string}[]} consoleMessages Console output during the visit.
  * @property {FailedResponse[]} failedResponses Responses at or above the failure threshold.
  * @property {DomProbe} dom What the page looked like once it settled.
+ * @property {LayoutReading[]} [layout] Layout measured at each configured viewport,
+ *   absent when the layout check is off for this route.
+ */
+
+/**
+ * @typedef {object} LayoutReading
+ * @property {string} viewport Viewport name, for example `mobile`.
+ * @property {number} width Viewport width in CSS pixels.
+ * @property {number} height Viewport height in CSS pixels.
+ * @property {{scrollWidth: number, viewportWidth: number}|null} horizontalOverflow
+ *   Set when the document is wider than the viewport, so the page scrolls sideways.
+ * @property {{element: string, visible: string, needed: string}[]} clipped
+ *   Elements whose content is cut off by their own overflow clipping.
+ * @property {string|null} error Why the page could not be measured, when it could not.
  */
 
 /**
@@ -58,6 +72,7 @@ export const CHECKS = Object.freeze({
   BROKEN_ASSET: 'broken-asset',
   CONSOLE_ERROR: 'console-error',
   AUTH_REDIRECT: 'auth-redirect',
+  LAYOUT: 'layout',
 });
 
 /**
@@ -75,6 +90,7 @@ export const CHECK_TO_CONFIG_KEY = Object.freeze({
   [CHECKS.BROKEN_ASSET]: 'brokenAssets',
   [CHECKS.CONSOLE_ERROR]: 'consoleErrors',
   [CHECKS.AUTH_REDIRECT]: 'authRedirects',
+  [CHECKS.LAYOUT]: 'layout',
 });
 
 /** File extensions that identify a static asset regardless of how it was requested. */
@@ -283,7 +299,51 @@ export function evaluateRoute(observation, options) {
     }
   }
 
+  if (enabled(CHECKS.LAYOUT) && Array.isArray(observation.layout) && !blank) {
+    const problems = layoutProblems(observation.layout);
+    if (problems.length > 0) {
+      failures.push({
+        check: CHECKS.LAYOUT,
+        message: problems[0],
+        detail: problems.join('\n'),
+      });
+    }
+  }
+
   return { ok: failures.length === 0, failures };
+}
+
+/**
+ * Turns layout readings into one line per problem a person would see.
+ *
+ * Two shapes count. A document wider than the viewport makes the whole page
+ * scroll sideways, which on a phone is the classic broken layout. An element
+ * that clips its own overflow and holds more than it shows hides content with
+ * no way to reach it. Both are geometry, measured in the browser, so a passing
+ * reading says nothing about colour, contrast or whether the page looks good.
+ *
+ * @param {LayoutReading[]} readings One reading per viewport.
+ * @returns {string[]} Problems, in viewport order.
+ */
+export function layoutProblems(readings) {
+  const problems = [];
+  for (const reading of readings) {
+    const where = `${reading.viewport} ${reading.width}x${reading.height}`;
+    if (reading.error) {
+      problems.push(`could not measure the layout at ${where}: ${firstLine(reading.error)}`);
+      continue;
+    }
+    if (reading.horizontalOverflow) {
+      problems.push(
+        `at ${where} the page scrolls sideways: it is ${reading.horizontalOverflow.scrollWidth}px wide ` +
+          `in a ${reading.horizontalOverflow.viewportWidth}px viewport`,
+      );
+    }
+    for (const item of reading.clipped ?? []) {
+      problems.push(`at ${where} content is cut off in ${item.element} (${item.visible} visible, ${item.needed} needed)`);
+    }
+  }
+  return problems;
 }
 
 /**
@@ -299,14 +359,15 @@ export function evaluateRoute(observation, options) {
  * @param {string} input.finalPath Path the browser ended on.
  * @param {string[]} input.protectedPrefixes Route prefixes that require a session.
  * @param {string[]} input.publicRoutes Routes that must stay reachable when signed in.
+ * @param {string[]} [input.loginRoutes] Sign-in routes, never treated as protected.
  * @returns {{kind: string, ok: boolean, message: string}|null} Verdict, or null when the route is not covered by an invariant.
  */
-export function checkAuthInvariant({ authenticated, route, finalPath, protectedPrefixes, publicRoutes }) {
-  const isProtected = protectedPrefixes.some((prefix) => matchesPrefix(route, prefix));
+export function checkAuthInvariant({ authenticated, route, finalPath, protectedPrefixes, publicRoutes, loginRoutes = [] }) {
+  const isProtected = isProtectedPath(route, protectedPrefixes, loginRoutes);
   const isPublic = publicRoutes.some((entry) => normalisePath(entry) === normalisePath(route));
 
   if (!authenticated && isProtected) {
-    const stillInside = protectedPrefixes.some((prefix) => matchesPrefix(finalPath, prefix));
+    const stillInside = isProtectedPath(finalPath, protectedPrefixes, loginRoutes);
     return {
       kind: 'protected-route-must-bounce-anonymous',
       ok: !stillInside,
@@ -328,6 +389,24 @@ export function checkAuthInvariant({ authenticated, route, finalPath, protectedP
   }
 
   return null;
+}
+
+/**
+ * Whether a path is inside the signed-in area.
+ *
+ * Sign-in routes are carved out of the protected prefixes. An app that keeps
+ * everything behind a login declares `/` as protected, and its sign-in page is
+ * then under that prefix too; without the carve-out, the redirect that proves
+ * the guard works would be read as the visitor staying inside.
+ *
+ * @param {string} value Route or path.
+ * @param {string[]} protectedPrefixes Protected route prefixes.
+ * @param {string[]} [loginRoutes] Sign-in routes, matched as prefixes.
+ * @returns {boolean} True when the path is protected and is not a sign-in route.
+ */
+export function isProtectedPath(value, protectedPrefixes, loginRoutes = []) {
+  if (loginRoutes.some((entry) => matchesPrefix(value, entry))) return false;
+  return protectedPrefixes.some((prefix) => matchesPrefix(value, prefix));
 }
 
 /**

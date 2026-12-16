@@ -16,15 +16,17 @@ import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 
-import { buildEvidence, loadConfig, loadPersonas, runSmoke } from '../src/index.js';
+import { ConfigError, EnvironmentError, buildEvidence, loadConfig, loadPersonas, runSmoke } from '../src/index.js';
 import { startStaticServer } from './helpers/static-server.js';
 import { browserAvailability } from './helpers/playwright.js';
 
 const SITE = fileURLToPath(new URL('./fixtures/static-site', import.meta.url));
+const PRIVATE_SITE = fileURLToPath(new URL('./fixtures/private-site', import.meta.url));
 const AUTH_MODULE = fileURLToPath(new URL('./fixtures/auth-module.mjs', import.meta.url));
 const FIXTURE_DIR = fileURLToPath(new URL('./fixtures', import.meta.url));
 
 let server;
+let privateServer;
 let browser;
 
 /**
@@ -76,11 +78,15 @@ function checksFor(evidence, route) {
 describe('crawling a real site', () => {
   before(async () => {
     browser = await browserAvailability();
-    if (browser.available) server = await startStaticServer(SITE);
+    if (browser.available) {
+      server = await startStaticServer(SITE);
+      privateServer = await startStaticServer(PRIVATE_SITE);
+    }
   });
 
   after(async () => {
     if (server) await server.close();
+    if (privateServer) await privateServer.close();
   });
 
   it('walks the reachable routes and passes on a healthy site', async (t) => {
@@ -213,6 +219,40 @@ describe('crawling a real site', () => {
     assert.equal(evidence.result, 'fail');
   });
 
+  it('turns the authentication rules off at every level with checks.authRedirects', async (t) => {
+    if (!browser.available) return t.skip(browser.reason);
+
+    // An app that shows its sign-in form at the protected URL itself never redirects,
+    // so its owner switches the rules off; no level may report them after that.
+    for (const level of [1, 3]) {
+      const evidence = await crawl({
+        level,
+        config: { routes: ['/traps/noisy-console'], protectedPrefixes: ['/traps'], checks: { authRedirects: false } },
+      });
+      assert.deepEqual(evidence.invariants, [], `level ${level} must record no authentication rule`);
+      assert.equal(evidence.result, 'pass', `level ${level}`);
+    }
+  });
+
+  it('stops with a configuration error when an auth module is missing or lacks its function', async (t) => {
+    if (!browser.available) return t.skip(browser.reason);
+
+    const run = (auth) =>
+      crawl({
+        level: 3,
+        config: { protectedPrefixes: ['/private'], publicRoutes: ['/', '/about'] },
+        personas: [{ id: 'anonymous' }, { id: 'member', auth, seeds: ['/private'] }],
+      });
+    await assert.rejects(
+      run({ strategy: 'module', path: './no-such-module.mjs' }),
+      (error) => error instanceof ConfigError && /auth module not found/.test(error.message),
+    );
+    await assert.rejects(
+      run({ strategy: 'module', path: AUTH_MODULE, export: 'signIn' }),
+      (error) => error instanceof ConfigError && /does not export a function named "signIn"/.test(error.message),
+    );
+  });
+
   it('fails a persona whose sign-in never took effect', async (t) => {
     if (!browser.available) return t.skip(browser.reason);
 
@@ -228,6 +268,84 @@ describe('crawling a real site', () => {
 
     assert.equal(evidence.result, 'fail');
     assert.equal(evidence.summary.personaErrors.length, 1);
+    assert.match(evidence.summary.personaErrors[0].message, /never reached the protected area/);
+  });
+
+  it('fails a page that scrolls sideways or cuts off its content, at the width where it happens', async (t) => {
+    if (!browser.available) return t.skip(browser.reason);
+
+    const evidence = await crawl({
+      level: 2,
+      only: ['/traps/overflow', '/traps/clipped', '/traps/intentional-clipping', '/about'],
+    });
+
+    assert.deepEqual(checksFor(evidence, '/traps/overflow'), ['layout']);
+    const overflow = evidence.results.find((result) => result.route === '/traps/overflow').failures[0];
+    assert.match(overflow.message, /^at mobile 375x812 the page scrolls sideways/);
+    assert.doesNotMatch(overflow.detail, /desktop/, 'the wide block fits on a desktop');
+
+    assert.deepEqual(checksFor(evidence, '/traps/clipped'), ['layout']);
+    assert.match(evidence.results.find((result) => result.route === '/traps/clipped').failures[0].message, /content is cut off in div\.card/);
+
+    assert.deepEqual(checksFor(evidence, '/traps/intentional-clipping'), [], 'ellipsis, line clamp, opt-out and screen-reader text are deliberate');
+    assert.deepEqual(checksFor(evidence, '/about'), []);
+    const about = evidence.results.find((result) => result.route === '/about');
+    assert.deepEqual(about.layoutViewports, ['mobile', 'tablet', 'laptop', 'desktop']);
+  });
+
+  it('skips the layout measurement when the check is off', async (t) => {
+    if (!browser.available) return t.skip(browser.reason);
+    const evidence = await crawl({ level: 2, only: ['/traps/overflow'], config: { checks: { layout: false } } });
+    assert.equal(evidence.result, 'pass');
+    assert.deepEqual(evidence.results[0].layoutViewports, []);
+    assert.equal(evidence.declared.layout, null);
+  });
+
+  it('pauses before each navigation when asked to', async (t) => {
+    if (!browser.available) return t.skip(browser.reason);
+    const evidence = await crawl({ level: 2, only: ['/about'], config: { navigationDelayMs: 400, checks: { layout: false } } });
+    assert.ok(evidence.results[0].durationMs >= 400, `visit took ${evidence.results[0].durationMs} ms`);
+  });
+
+  it('stops before crawling when nothing answers at the URL', async (t) => {
+    if (!browser.available) return t.skip(browser.reason);
+    const closed = await startStaticServer(SITE);
+    await closed.close();
+    await assert.rejects(
+      crawl({ level: 3, config: { baseUrl: closed.url, startupTimeoutMs: 500 } }),
+      (error) => error instanceof EnvironmentError && /Nothing answered/.test(error.message),
+    );
+  });
+
+  it('checks an app where every page is behind the login', async (t) => {
+    if (!browser.available) return t.skip(browser.reason);
+
+    const evidence = await crawl({
+      level: 3,
+      config: { baseUrl: privateServer.url, protectedPrefixes: ['/'], loginRoutes: ['/login'] },
+      personas: [
+        { id: 'anonymous' },
+        { id: 'member', auth: { strategy: 'module', path: AUTH_MODULE } },
+      ],
+    });
+
+    assert.equal(evidence.result, 'pass', JSON.stringify({ invariants: evidence.invariants, errors: evidence.summary.personaErrors }, null, 2));
+    const bounced = evidence.invariants.filter((invariant) => invariant.persona === 'anonymous');
+    assert.ok(bounced.length > 0 && bounced.every((invariant) => invariant.ok), 'every anonymous redirect to /login counts as the guard working');
+    const member = evidence.results.filter((result) => result.persona === 'member').map((result) => result.route).sort();
+    assert.deepEqual(member.filter((route) => route !== '/login'), ['/', '/settings']);
+  });
+
+  it('notices a signed-in persona that never got past the login, when every page is protected', async (t) => {
+    if (!browser.available) return t.skip(browser.reason);
+
+    const evidence = await crawl({
+      level: 2,
+      config: { baseUrl: privateServer.url, protectedPrefixes: ['/'], loginRoutes: ['/login'] },
+      personas: [{ id: 'broken-session', auth: { strategy: 'storageState', path: './empty-state.json' } }],
+    });
+
+    assert.equal(evidence.result, 'fail');
     assert.match(evidence.summary.personaErrors[0].message, /never reached the protected area/);
   });
 

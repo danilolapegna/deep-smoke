@@ -1,11 +1,12 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
 import { DEFAULT_CONFIG } from '../src/config.js';
-import { buildEvidence, writeEvidence } from '../src/evidence.js';
+import { buildEvidence, createGitAdapter, writeEvidence } from '../src/evidence.js';
 import { assessEvidence, behaviourChangedBetween, checkFreshness, verifyEvidence } from '../src/verify.js';
 
 const OLD = 'a'.repeat(40);
@@ -51,9 +52,12 @@ function fakeGit({ available = true, head = NEW, known = [OLD, NEW], ancestors =
  * @param {object} [options] Shape controls.
  * @returns {object} Evidence.
  */
-function evidenceAt({ commit = OLD, level = 3, failing = 0, truncated = false, scoped = false, personas = ['anonymous'], createdAt } = {}) {
+function evidenceAt({ commit = OLD, level = 3, failing = 0, truncated = false, scoped = false, personas = ['anonymous'], createdAt, layout = 'measured' } = {}) {
+  const config = structuredClone(DEFAULT_CONFIG);
+  if (layout === 'off') config.checks.layout = false;
+  const measured = layout === 'measured' ? config.layout.viewports.map((viewport) => viewport.name) : ['mobile'];
   const results = personas.flatMap((persona) => [
-    { persona, route: '/', requestedPath: '/', finalPath: '/', ok: true, flaky: false, durationMs: 5, failures: [] },
+    { persona, route: '/', requestedPath: '/', finalPath: '/', ok: true, flaky: false, durationMs: 5, layoutViewports: layout === 'off' ? [] : measured, failures: [] },
   ]);
   for (let index = 0; index < failing; index += 1) {
     results.push({ persona: personas[0], route: `/bad-${index}`, requestedPath: `/bad-${index}`, finalPath: `/bad-${index}`, ok: false, flaky: false, durationMs: 5, failures: [{ check: 'blank-screen', message: 'blank' }] });
@@ -72,7 +76,7 @@ function evidenceAt({ commit = OLD, level = 3, failing = 0, truncated = false, s
       startedAt: createdAt ? new Date(createdAt) : new Date(),
       durationMs: 100,
       baseUrl: 'http://localhost:4173',
-      config: structuredClone(DEFAULT_CONFIG),
+      config,
     },
     { vcs: commit ? { kind: 'git', commit, branch: 'main', dirty: false } : { kind: 'none', commit: null, branch: null, dirty: null } },
   );
@@ -80,6 +84,7 @@ function evidenceAt({ commit = OLD, level = 3, failing = 0, truncated = false, s
 }
 
 const FRESHNESS = { behaviourPaths: DEFAULT_CONFIG.freshness.behaviourPaths, maxAgeMinutes: 120 };
+const LAYOUT = DEFAULT_CONFIG.layout.viewports.map((viewport) => viewport.name);
 
 describe('behaviourChangedBetween', () => {
   it('says nothing changed when the commits are the same', () => {
@@ -238,6 +243,39 @@ describe('assessEvidence', () => {
     assert.ok(verdict.reasons.some((reason) => reason.includes('admin')));
   });
 
+  it('rejects level 3 evidence that never measured the layout', () => {
+    const evidence = evidenceAt({ commit: NEW, layout: 'off' });
+    const verdict = assessEvidence({ evidence, level: 3, requiredLayoutViewports: LAYOUT, ...base });
+    assert.equal(verdict.ok, false);
+    assert.ok(verdict.reasons.some((reason) => reason.includes('did not measure the layout')));
+  });
+
+  it('treats evidence from before the layout check like a crawl that skipped it', () => {
+    const evidence = evidenceAt({ commit: NEW });
+    delete evidence.declared.layout;
+    delete evidence.declared.checks.layout;
+    const verdict = assessEvidence({ evidence, level: 3, requiredLayoutViewports: LAYOUT, ...base });
+    assert.ok(verdict.reasons.some((reason) => reason.includes('Re-run the crawl')));
+  });
+
+  it('rejects level 3 evidence with a route measured at fewer viewports than required', () => {
+    const evidence = evidenceAt({ commit: NEW, layout: 'partial' });
+    const verdict = assessEvidence({ evidence, level: 3, requiredLayoutViewports: LAYOUT, ...base });
+    assert.ok(verdict.reasons.some((reason) => reason.includes('no layout measurement at every required viewport')));
+  });
+
+  it('accepts level 3 evidence without layout when the configuration turns the check off', () => {
+    const evidence = evidenceAt({ commit: NEW, layout: 'off' });
+    const verdict = assessEvidence({ evidence, level: 3, requiredLayoutViewports: [], ...base });
+    assert.equal(verdict.ok, true, verdict.reasons.join('; '));
+  });
+
+  it('does not demand layout coverage below level 3', () => {
+    const evidence = evidenceAt({ commit: NEW, level: 2, layout: 'off' });
+    const verdict = assessEvidence({ evidence, level: 2, requiredLayoutViewports: LAYOUT, ...base });
+    assert.equal(verdict.ok, true, verdict.reasons.join('; '));
+  });
+
   it('does not demand full persona coverage below level 3', () => {
     const verdict = assessEvidence({
       evidence: evidenceAt({ commit: NEW, level: 2, personas: ['anonymous'] }),
@@ -293,6 +331,30 @@ describe('verifyEvidence', () => {
     });
     assert.equal(verification.ok, true);
     assert.equal(verification.accepted.file, file);
+  });
+
+  it('reads behaviour paths from the directory it runs in, so a root file of a monorepo needs :/', () => {
+    const dir = fs.mkdtempSync(path.join(workspace, 'mono-'));
+    const git = (...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' }).trim();
+    git('init', '-q', '-b', 'main');
+    git('config', 'user.email', 'dev@example.com');
+    git('config', 'user.name', 'dev');
+    fs.mkdirSync(path.join(dir, 'packages', 'web', 'src'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'pnpm-lock.yaml'), 'lockfileVersion: 9\n');
+    fs.writeFileSync(path.join(dir, 'packages', 'web', 'src', 'app.js'), 'export const a = 1;\n');
+    git('add', '-A');
+    git('commit', '-q', '-m', 'init');
+    const from = git('rev-parse', 'HEAD');
+    fs.appendFileSync(path.join(dir, 'pnpm-lock.yaml'), '# a dependency moved\n');
+    git('commit', '-q', '-am', 'lockfile');
+    const to = git('rev-parse', 'HEAD');
+
+    const fromPackage = createGitAdapter(path.join(dir, 'packages', 'web'));
+    const bare = behaviourChangedBetween({ from, to, behaviourPaths: ['src', 'pnpm-lock.yaml'], git: fromPackage });
+    assert.equal(bare.changed, false, 'a bare name is looked up in the package directory, where no lockfile lives');
+    const fromTop = behaviourChangedBetween({ from, to, behaviourPaths: ['src', ':/pnpm-lock.yaml'], git: fromPackage });
+    assert.equal(fromTop.changed, true);
+    assert.deepEqual(fromTop.files, ['pnpm-lock.yaml']);
   });
 
   it('reports an unreadable candidate instead of crashing', () => {

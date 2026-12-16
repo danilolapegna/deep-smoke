@@ -25,6 +25,7 @@ export { ConfigError, EnvironmentError, exitCodeFor } from './errors.js';
 export {
   CONFIG_FILENAME,
   DEFAULT_CONFIG,
+  DEFAULT_LAYOUT_VIEWPORTS,
   PERSONAS_FILENAME,
   loadConfig,
   normaliseBaseUrl,
@@ -40,9 +41,12 @@ export {
   evaluateRoute,
   isBlankScreen,
   isErrorBoundary,
+  isProtectedPath,
+  layoutProblems,
 } from './assertions.js';
 export { collectLinks, crawlPersona, normaliseRoute, runSmoke, visitRoute } from './crawler.js';
 export { loadPlaywright, launchBrowser } from './browser.js';
+export { waitForServer } from './readiness.js';
 export {
   EVIDENCE_SCHEMA_VERSION,
   buildEvidence,
@@ -55,7 +59,13 @@ export {
   validateEvidenceShape,
   writeEvidence,
 } from './evidence.js';
-export { assessEvidence, behaviourChangedBetween, checkFreshness, verifyEvidence } from './verify.js';
+export {
+  assessEvidence,
+  behaviourChangedBetween,
+  checkFreshness,
+  layoutCoverageProblems,
+  verifyEvidence,
+} from './verify.js';
 export {
   EXIT_CODES,
   createStyler,

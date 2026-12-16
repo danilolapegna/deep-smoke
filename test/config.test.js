@@ -88,6 +88,46 @@ describe('loadConfig', () => {
     assert.deepEqual(config.routes, ['/', '/about']);
   });
 
+  it('rejects a misspelt key inside a section, where merging would hide it', () => {
+    const http = writeConfig('section-typo.json', { http: { thirdPartyIsFatall: true } });
+    assert.throws(
+      () => loadConfig({ cwd: workspace, configPath: http }),
+      (error) => error instanceof ConfigError && /http\.thirdPartyIsFatall/.test(error.message),
+    );
+    const consoleTypo = writeConfig('console-typo.json', { console: { ignorePattern: ['^Download the React DevTools'] } });
+    assert.throws(() => loadConfig({ cwd: workspace, configPath: consoleTypo }), /console\.ignorePattern\b/);
+  });
+
+  it('treats underscore keys as comments inside sections too, checks included', () => {
+    const file = writeConfig('nested-comments.json', {
+      checks: { _: 'layout stays on', layout: true },
+      console: { _failPatterns: 'left unset on purpose' },
+    });
+    const { config } = loadConfig({ cwd: workspace, configPath: file });
+    assert.equal(config.checks.layout, true);
+    assert.equal('_failPatterns' in config.console, false);
+    assert.deepEqual(config.console.failPatterns, DEFAULT_CONFIG.console.failPatterns);
+  });
+
+  it('loads the annotated example config', () => {
+    const example = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../examples/deep-smoke.config.json');
+    assert.doesNotThrow(() => loadConfig({ cwd: workspace, configPath: example }));
+  });
+
+  it('accepts every JSON configuration example in the README', () => {
+    // A Windows checkout may turn line endings into CRLF; the examples are the same either way.
+    const readme = fs.readFileSync(new URL('../README.md', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+    const blocks = [...readme.matchAll(/```json\n([\s\S]*?)```/g)].map((match) => JSON.parse(match[1]));
+    assert.ok(blocks.length >= 4, `expected the README's JSON examples, found ${blocks.length}`);
+    blocks.forEach((block, index) => {
+      const file = writeConfig(`readme-${index}.json`, block);
+      assert.doesNotThrow(() => loadConfig({ cwd: workspace, configPath: file }), `README JSON example ${index + 1}`);
+    });
+    const ignoreExample = blocks.find((block) => block.console?.ignorePatterns);
+    assert.deepEqual(ignoreExample.console.ignorePatterns.slice(0, 8), DEFAULT_CONFIG.console.ignorePatterns);
+    assert.deepEqual(DEFAULT_CONFIG.http.ignoreUrlPatterns, ['/favicon\\.ico(\\?|$)']);
+  });
+
   it('names the file when the JSON is malformed', () => {
     const file = writeConfig('broken.json', '{ "routes": [ }');
     assert.throws(() => loadConfig({ cwd: workspace, configPath: file }), /broken\.json/);
@@ -109,6 +149,51 @@ describe('loadConfig', () => {
 
     const badPattern = writeConfig('bad-pattern.json', { console: { failPatterns: ['('] } });
     assert.throws(() => loadConfig({ cwd: workspace, configPath: badPattern }), /regular expression/);
+  });
+
+  it('measures the layout at four widths unless told otherwise', () => {
+    const { config } = loadConfig({ cwd: workspace });
+    assert.equal(config.checks.layout, true);
+    assert.deepEqual(config.layout.viewports.map((viewport) => viewport.width), [375, 768, 1024, 1440]);
+
+    const file = writeConfig('one-viewport.json', { layout: { viewports: [{ name: 'kiosk', width: 1080, height: 1920 }] } });
+    assert.deepEqual(loadConfig({ cwd: workspace, configPath: file }).config.layout.viewports.map((viewport) => viewport.name), ['kiosk']);
+  });
+
+  it('rejects a viewport list it could not measure as written', () => {
+    const cases = [
+      [{ layout: { viewports: [] } }, /at least one/],
+      [{ layout: { viewports: [{ name: 'tiny', width: 50, height: 800 }] } }, /whole-number sides from 200 to 10000/],
+      [{ layout: { viewports: [{ name: 'a', width: 400, height: 800 }, { name: 'a', width: 500, height: 800 }] } }, /used twice/],
+      [{ layout: { viewport: [] } }, /Unknown layout key/],
+    ];
+    for (const [index, [contents, message]] of cases.entries()) {
+      const file = writeConfig(`layout-${index}.json`, contents);
+      assert.throws(() => loadConfig({ cwd: workspace, configPath: file }), message);
+    }
+  });
+
+  it('asks for the sign-in route when every page is protected', () => {
+    const missing = writeConfig('all-private.json', { protectedPrefixes: ['/'] });
+    assert.throws(() => loadConfig({ cwd: workspace, configPath: missing }), /loginRoutes/);
+
+    const declared = writeConfig('all-private-ok.json', { protectedPrefixes: ['/'], loginRoutes: ['/login'] });
+    assert.deepEqual(loadConfig({ cwd: workspace, configPath: declared }).config.loginRoutes, ['/login']);
+
+    const rootLogin = writeConfig('root-login.json', { loginRoutes: ['/'] });
+    assert.throws(() => loadConfig({ cwd: workspace, configPath: rootLogin }), /every page a sign-in page/);
+  });
+
+  it('bounds the pause before navigation and the startup wait', () => {
+    for (const value of [-1, 60_001, 1.5, '200']) {
+      const file = writeConfig('delay.json', { navigationDelayMs: value });
+      assert.throws(() => loadConfig({ cwd: workspace, configPath: file }), /navigationDelayMs/);
+    }
+    const startup = writeConfig('startup.json', { startupTimeoutMs: -5 });
+    assert.throws(() => loadConfig({ cwd: workspace, configPath: startup }), /startupTimeoutMs/);
+
+    const https = writeConfig('https.json', { browser: { ignoreHTTPSErrors: 'yes' } });
+    assert.throws(() => loadConfig({ cwd: workspace, configPath: https }), /ignoreHTTPSErrors/);
   });
 
   it('does not mutate the exported defaults', () => {

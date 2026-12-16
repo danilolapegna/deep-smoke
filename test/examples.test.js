@@ -24,6 +24,8 @@ describe('the shipped examples', () => {
     assert.deepEqual(config.protectedPrefixes, ['/app', '/admin']);
     assert.equal(config.checks.authRedirects, true);
     assert.equal(config.personas, './deep-smoke.personas.json');
+    assert.deepEqual(config.loginRoutes, ['/sign-in']);
+    assert.deepEqual(config.layout.viewports.map((viewport) => viewport.name), ['mobile', 'tablet', 'laptop', 'desktop']);
   });
 
   it('personas example loads, and demonstrates all four strategies', () => {

@@ -1,9 +1,11 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { detectAuthenticationNotEngaged, matchesRoutePattern, normaliseRoute, shouldIgnoreRoute } from '../src/crawler.js';
+import { assertAuthRulesCheckable, assertSomethingToVisit, detectAuthenticationNotEngaged, matchesRoutePattern, normaliseRoute, runSmoke, shouldIgnoreRoute } from '../src/crawler.js';
 import { launchBrowser, loadPlaywright } from '../src/browser.js';
-import { EnvironmentError } from '../src/errors.js';
+import { ConfigError, EnvironmentError } from '../src/errors.js';
+import { loadConfig } from '../src/config.js';
+import { loadPersonas } from '../src/personas.js';
 
 const BASE = 'https://app.example.com';
 
@@ -98,6 +100,12 @@ describe('detectAuthenticationNotEngaged', () => {
   it('says nothing when the app declares no protected area', () => {
     assert.equal(detectAuthenticationNotEngaged(report([['/app', '/login']]), []), null);
   });
+
+  it('notices a session that never engaged when every page is protected', () => {
+    const bounced = report([['/', '/login'], ['/settings', '/login']]);
+    assert.match(detectAuthenticationNotEngaged(bounced, ['/'], ['/login']), /never reached the protected area/);
+    assert.equal(detectAuthenticationNotEngaged(report([['/', '/'], ['/settings', '/login']]), ['/'], ['/login']), null);
+  });
 });
 
 describe('loadPlaywright', () => {
@@ -175,5 +183,86 @@ describe('launchBrowser', () => {
     const { playwright, attempts } = stub(() => true);
     await launchBrowser({ playwright, browser: { headless: true, channel: 'msedge', launchArgs: [] } });
     assert.deepEqual(attempts.map((attempt) => attempt.channel), ['msedge']);
+  });
+});
+
+describe('a run with nothing to visit', () => {
+  const plan = (seeds) => ({ personas: [{ persona: { id: 'anonymous' }, seeds }] });
+
+  it('is a configuration error when --only names only ignored routes', () => {
+    assert.throws(
+      () => assertSomethingToVisit(plan(['/traps/overflow']), ['/traps/*'], ['/traps/overflow']),
+      (error) => error instanceof ConfigError && /every route in --only matches ignoreRoutes/.test(error.message),
+    );
+  });
+
+  it('is a configuration error when every seed of a persona is ignored', () => {
+    assert.throws(
+      () => assertSomethingToVisit(plan(['/admin']), ['/admin*'], []),
+      (error) => error instanceof ConfigError && /persona "anonymous"/.test(error.message),
+    );
+  });
+
+  it('is a configuration error when a persona has no route at all', () => {
+    assert.throws(
+      () => assertSomethingToVisit(plan([]), [], []),
+      (error) => error instanceof ConfigError && /name no route/.test(error.message),
+    );
+  });
+
+  it('lets a plan through when one seed survives the ignore list', () => {
+    assert.doesNotThrow(() => assertSomethingToVisit(plan(['/traps/overflow', '/about']), ['/traps/*'], []));
+  });
+
+  it('stops runSmoke before a browser is needed', async () => {
+    const { config } = loadConfig({ cwd: process.cwd(), overrides: { baseUrl: 'http://127.0.0.1:9', ignoreRoutes: ['/traps/*'] } });
+    const { personas } = loadPersonas({ source: null });
+    await assert.rejects(
+      runSmoke({ config, personas, level: 2, only: ['/traps/overflow'], playwright: { chromium: null } }),
+      (error) => error instanceof ConfigError && /Nothing to visit/.test(error.message),
+    );
+  });
+});
+
+describe('a level 3 run that could not check the protected routes', () => {
+  const signedIn = { id: 'member', authenticated: true };
+  const signedOut = { id: 'anonymous', authenticated: false };
+  const plan = (personas, requireAuthInvariants = true) => ({
+    requireAuthInvariants,
+    personas: personas.map((persona) => ({ persona, seeds: ['/'] })),
+  });
+  const config = (extra = {}) => ({ protectedPrefixes: ['/app'], checks: { authRedirects: true }, ...extra });
+
+  it('is a configuration error when every persona is signed in', () => {
+    assert.throws(
+      () => assertAuthRulesCheckable(plan([signedIn]), config()),
+      (error) => error instanceof ConfigError && /add \{ "id": "anonymous" \}/.test(error.message),
+    );
+  });
+
+  it('lets the run through with a signed-out persona', () => {
+    assert.doesNotThrow(() => assertAuthRulesCheckable(plan([signedOut, signedIn]), config()));
+  });
+
+  it('does not apply without protected prefixes, below level 3, or with the rule switched off', () => {
+    assert.doesNotThrow(() => assertAuthRulesCheckable(plan([signedIn]), config({ protectedPrefixes: [] })));
+    assert.doesNotThrow(() => assertAuthRulesCheckable(plan([signedIn], false), config()));
+    assert.doesNotThrow(() =>
+      assertAuthRulesCheckable(plan([signedIn]), config({ checks: { authRedirects: false } })),
+    );
+  });
+
+  it('stops runSmoke before a browser is needed', async () => {
+    const { config: loaded } = loadConfig({
+      cwd: process.cwd(),
+      overrides: { baseUrl: 'http://127.0.0.1:9', protectedPrefixes: ['/app'] },
+    });
+    const { personas } = loadPersonas({
+      source: [{ id: 'member', auth: { strategy: 'storageState', path: './package.json' } }],
+    });
+    await assert.rejects(
+      runSmoke({ config: loaded, personas, level: 3, playwright: { chromium: null } }),
+      (error) => error instanceof ConfigError && /every persona in this run is signed in/.test(error.message),
+    );
   });
 });

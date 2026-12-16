@@ -46,7 +46,10 @@ function seedEvidence(dir, level) {
     personaReports: [
       {
         persona: { id: 'anonymous', label: 'Anonymous', authenticated: false, authStrategy: 'none', authDetail: 'anonymous' },
-        results: [{ persona: 'anonymous', route: '/', requestedPath: '/', finalPath: '/', ok: true, flaky: false, durationMs: 4, failures: [] }],
+        results: [{
+          persona: 'anonymous', route: '/', requestedPath: '/', finalPath: '/', ok: true, flaky: false, durationMs: 4,
+          layoutViewports: DEFAULT_CONFIG.layout.viewports.map((viewport) => viewport.name), failures: [],
+        }],
         invariants: [],
         truncated: false,
         truncationReason: null,
@@ -112,8 +115,15 @@ describe('helpText', () => {
 
   it('documents every flag it accepts', () => {
     const help = helpText();
-    for (const flag of ['--url', '--only', '--personas', '--json', '--allow-unversioned', '--channel']) {
+    for (const flag of ['--url', '--only', '--personas', '--json', '--allow-unversioned', '--channel',
+      '--ignore-https-errors', '--startup-timeout-ms', '--navigation-delay-ms']) {
       assert.ok(help.includes(flag), `help is missing ${flag}`);
+    }
+  });
+
+  it('keeps every option and its description apart, however long the flag', () => {
+    for (const line of helpText().split('\n').filter((entry) => entry.startsWith('  --'))) {
+      assert.match(line, /^ {2}--\S+(?:, -\w)?\s{2,}\S/, `cramped help line: ${line}`);
     }
   });
 });
@@ -164,6 +174,19 @@ describe('command line', () => {
     const { code, stderr } = await cli(['--nope']);
     assert.equal(code, 2);
     assert.match(stderr, /Unknown option: --nope/);
+  });
+
+  it('exits 3, without crawling, when nothing answers at the url', async (t) => {
+    const { browserAvailability } = await import('./helpers/playwright.js');
+    const browser = await browserAvailability();
+    if (!browser.available) return t.skip(browser.reason);
+    const { startStaticServer } = await import('./helpers/static-server.js');
+    const closed = await startStaticServer(workspace);
+    await closed.close();
+    const { code, stderr } = await cli(['--level=1', `--url=${closed.url}`, '--startup-timeout-ms=300', '--no-evidence']);
+    assert.equal(code, 3, stderr);
+    assert.match(stderr, /Nothing answered at/);
+    assert.match(stderr, /No route was crawled/);
   });
 
   it('exits 2 when a run has no target url', async () => {

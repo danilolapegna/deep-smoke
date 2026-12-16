@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Intentional clipping</title>
+    <link rel="icon" href="data:," />
+  </head>
+  <body>
+    <main id="app">
+      <h1>Deliberate clipping</h1>
+      <p style="width: 140px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis">A long product title, truncated with an ellipsis on purpose</p>
+      <p style="width: 200px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden">
+        A description clamped to two lines. The rest of the text is on the product page, which is where a reader who wants it will go next.
+      </p>
+      <div data-visual-clipping-allow="decorative ticker" style="width: 200px; white-space: nowrap; overflow: hidden">
+        Decorative ticker text that moves in the real app and is clipped on purpose here
+      </div>
+      <span style="position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0)">Text for screen readers only</span>
+    </main>
+  </body>
+</html>

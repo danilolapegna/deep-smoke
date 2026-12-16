@@ -1,6 +1,6 @@
 {
   "name": "deep-smoke",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Levelled smoke-testing crawler for web apps: walk every reachable route, as every persona, with and without authentication, and assert the page actually rendered something real.",
   "keywords": [
     "smoke-test",

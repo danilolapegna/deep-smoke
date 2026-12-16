@@ -112,6 +112,10 @@ export function formatRunReport(evidence, { color = false, maxFailures = 25, evi
       `auth rules  ${evidence.summary.invariantsChecked} checked, ${evidence.summary.invariantsViolated} violated`,
     );
   }
+  const viewports = evidence.declared?.layout?.viewports ?? [];
+  if (viewports.length > 0) {
+    lines.push(`layout      every route at ${viewports.map((viewport) => `${viewport.width}px`).join(', ')}`);
+  }
   lines.push(`duration    ${formatDuration(evidence.durationMs)}`);
   if (evidence.vcs?.commit) {
     lines.push(`commit      ${evidence.vcs.commit.slice(0, 12)}${evidence.vcs.dirty ? style(' (working tree not clean)', 'dim') : ''}`);

@@ -57,6 +57,9 @@ const FLAGS = {
   commit: { value: 'string', help: 'Commit to stamp evidence with (run) or verify against (verify). Default: HEAD.' },
   channel: { value: 'string', help: 'Browser channel to use, for example chrome or msedge.' },
   'browser-path': { value: 'string', help: 'Path to a browser executable, bypassing channel detection.' },
+  'ignore-https-errors': { value: false, help: 'Accept a self-signed or otherwise invalid HTTPS certificate.' },
+  'startup-timeout-ms': { value: 'number', help: 'How long to wait for the app to answer before crawling. Default 30000.' },
+  'navigation-delay-ms': { value: 'number', help: 'Pause before every page load, for servers that rate-limit (0 to 60000).' },
   headed: { value: false, help: 'Show the browser window. Useful when a route fails only for you.' },
   json: { value: false, help: 'Print the evidence object to stdout as JSON.' },
   quiet: { value: false, help: 'Suppress the human report. Exit codes still apply.' },
@@ -139,13 +142,12 @@ export function parseArgs(argv) {
  * @returns {string} Help text.
  */
 export function helpText() {
-  const options = Object.entries(FLAGS)
-    .map(([name, spec]) => {
-      const value = spec.value === false ? '' : spec.value === 'optional-string' ? '[=<value>]' : '=<value>';
-      const flag = `  --${name}${value}${spec.alias ? `, -${spec.alias}` : ''}`;
-      return `${flag.padEnd(30)}${spec.help}`;
-    })
-    .join('\n');
+  const flags = Object.entries(FLAGS).map(([name, spec]) => {
+    const value = spec.value === false ? '' : spec.value === 'optional-string' ? '[=<value>]' : '=<value>';
+    return [`  --${name}${value}${spec.alias ? `, -${spec.alias}` : ''}`, spec.help];
+  });
+  const width = Math.max(...flags.map(([flag]) => flag.length)) + 2;
+  const options = flags.map(([flag, help]) => `${flag.padEnd(width)}${help}`).join('\n');
 
   return `deep-smoke ${VERSION}
 Walk every reachable route, as every kind of user, and check the page actually rendered.
@@ -160,15 +162,18 @@ LEVELS
   --level=2   The surface of one feature, signed out and signed in.
               For a medium or large feature, or anything touching shared layout.
   --level=3   The entire reachable route tree, every persona, with and without
-              authentication, plus the authentication rules below.
+              authentication, plus a probe of every declared protected prefix
+              and public route.
               For the gate before merging. Run it against a production build.
 
 WHAT COUNTS AS A FAILURE
   An uncaught exception, an error boundary, a blank screen, a 4xx or 5xx on
   navigation, a broken same-origin asset, a console error matching the configured
-  patterns, and, at level 3, a violated authentication rule: a protected route
-  reachable while signed out, or a public route that bounces a signed-in user.
-  Every check can be switched off individually in the config.
+  patterns, a page that scrolls sideways or cuts off its content at phone, tablet,
+  laptop or desktop width, and a violated authentication rule on a route a persona
+  visits: a protected route reachable while signed out, or a public route that
+  bounces a signed-in user. Every check can be switched off individually in the
+  config.
 
 OPTIONS
 ${options}
@@ -177,7 +182,8 @@ EXIT CODES
   0  the crawl passed, or the evidence was accepted
   1  something failed: a route, an authentication rule, or the evidence check
   2  the command or the configuration was wrong
-  3  the machine could not run the crawl: no Playwright, no browser, no session
+  3  the crawl could not run: no Playwright, no browser, no session, or nothing
+     answering at the URL
 
 EXAMPLES
   Quick check of one route while developing:
@@ -186,7 +192,7 @@ EXAMPLES
   The feature you just changed, signed out and signed in:
     deep-smoke --level=2 --url=http://localhost:5173 --only=/orders,/orders/new
 
-  The gate, against a production build:
+  The gate, against a production build (deep-smoke waits for it to answer):
     npm run build && npm run preview &
     deep-smoke --level=3 --url=http://localhost:4173
 
@@ -212,17 +218,20 @@ function overridesFrom(flags) {
   if (flags.url) overrides.baseUrl = flags.url;
   if (flags.personas) overrides.personas = flags.personas;
   if (flags['max-routes'] !== undefined) overrides.maxRoutes = flags['max-routes'];
+  if (flags['startup-timeout-ms'] !== undefined) overrides.startupTimeoutMs = flags['startup-timeout-ms'];
+  if (flags['navigation-delay-ms'] !== undefined) overrides.navigationDelayMs = flags['navigation-delay-ms'];
   if (flags['budget-ms'] !== undefined) overrides.budgetMs = flags['budget-ms'];
   if (flags['evidence-dir'] || flags['no-evidence']) {
     overrides.evidence = {};
     if (flags['evidence-dir']) overrides.evidence.dir = flags['evidence-dir'];
     if (flags['no-evidence']) overrides.evidence.write = false;
   }
-  if (flags.channel || flags['browser-path'] || flags.headed) {
+  if (flags.channel || flags['browser-path'] || flags.headed || flags['ignore-https-errors']) {
     overrides.browser = {};
     if (flags.channel) overrides.browser.channel = flags.channel;
     if (flags['browser-path']) overrides.browser.executablePath = flags['browser-path'];
     if (flags.headed) overrides.browser.headless = false;
+    if (flags['ignore-https-errors']) overrides.browser.ignoreHTTPSErrors = true;
   }
   return overrides;
 }

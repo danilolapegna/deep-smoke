@@ -14,10 +14,13 @@
   "_personas": "A path, or an inline array. Omit it entirely to crawl as a single anonymous visitor.",
 
   "protectedPrefixes": ["/app", "/admin"],
-  "_protectedPrefixes": "Level 3 rule: an anonymous visitor must be redirected away from these.",
+  "_protectedPrefixes": "An anonymous visitor must be redirected away from these. Checked on every route a persona visits, and probed at level 3. An app that shows its sign-in form at the protected URL itself sets checks.authRedirects to false.",
 
   "publicRoutes": ["/", "/pricing", "/blog"],
   "_publicRoutes": "Level 3 rule: a signed-in visitor must not be redirected away from these.",
+
+  "loginRoutes": ["/sign-in"],
+  "_loginRoutes": "Where signed-out visitors are sent. Never treated as protected, even under a protected prefix. Required when protectedPrefixes contains \"/\", because then every page is protected, the sign-in page included.",
 
   "maxRoutes": 100,
   "budgetMs": 180000,
@@ -27,10 +30,16 @@
   "routeTimeoutMs": 45000,
   "settleMs": 250,
   "readySelector": null,
-  "_readySelector": "A selector that only exists once your app has finished its first render. Worth setting on a slow app: it makes every visit both faster and more reliable than a fixed delay.",
+  "_readySelector": "A selector that marks your first render. The wait for content, capped at 6 seconds, also ends when it matches, which helps a page with no text, such as a canvas. For pages that render late, raise settleMs.",
 
   "retryFailedRoutes": true,
   "_retryFailedRoutes": "Visit a failing route once more on a fresh page. Only a failure that reproduces is reported.",
+
+  "startupTimeoutMs": 30000,
+  "_startupTimeoutMs": "How long to wait for the app to answer before the crawl starts. If nothing answers in time the run stops with exit code 3 and no route is judged.",
+
+  "navigationDelayMs": 0,
+  "_navigationDelayMs": "Pause before every page load. Raise it, for example to 300, when the server or a proxy in front of it rate-limits a burst of requests from one client.",
 
   "checks": {
     "pageExceptions": true,
@@ -39,8 +48,19 @@
     "httpStatus": true,
     "brokenAssets": true,
     "consoleErrors": true,
-    "authRedirects": true
+    "authRedirects": true,
+    "layout": true
   },
+
+  "layout": {
+    "viewports": [
+      { "name": "mobile", "width": 375, "height": 812 },
+      { "name": "tablet", "width": 768, "height": 1024 },
+      { "name": "laptop", "width": 1024, "height": 768 },
+      { "name": "desktop", "width": 1440, "height": 1000 }
+    ]
+  },
+  "_layout": "Every route is measured at each width for a page that scrolls sideways and for content cut off by its own container. Mark deliberate clipping with data-visual-clipping-allow on the clipping element.",
 
   "errorBoundary": {
     "selectors": ["[data-error-boundary]", ".error-fallback"],
@@ -50,14 +70,21 @@
 
   "console": {
     "severity": "error",
-    "ignorePatterns": ["^ResizeObserver loop", "third-party-widget"],
+    "ignorePatterns": [
+      "^Failed to load resource", "^net::ERR_", "^\\[vite\\]", "^\\[HMR\\]",
+      "^Download the React DevTools", "^ResizeObserver loop", "^A preload for",
+      "^The resource .* was preloaded",
+      "third-party-widget"
+    ],
+    "_ignorePatterns": "A list replaces the defaults instead of adding to them. The first eight entries are the defaults, kept on purpose; the last one is this project's own noise.",
     "_failPatterns": "Leave failPatterns unset to use the built-in list of messages that mean a page is broken. Set it to [] to fail on every console error at the chosen severity, which is strict but honest on a codebase that has no console noise."
   },
 
   "http": {
     "failFrom": 400,
     "thirdPartyIsFatal": false,
-    "ignoreUrlPatterns": ["/favicon\\.ico(\\?|$)", "analytics\\."]
+    "ignoreUrlPatterns": ["/favicon\\.ico(\\?|$)", "analytics\\."],
+    "_ignoreUrlPatterns": "A list replaces the default, so the favicon entry is repeated here."
   },
 
   "evidence": {
@@ -76,6 +103,8 @@
     "executablePath": null,
     "headless": true,
     "viewport": { "width": 1366, "height": 900 },
-    "launchArgs": []
-  }
+    "launchArgs": [],
+    "ignoreHTTPSErrors": false
+  },
+  "_browser": "ignoreHTTPSErrors accepts a self-signed certificate, for an app served over HTTPS on a local or staging machine."
 }

@@ -160,6 +160,7 @@ export function checkFreshness({ evidence, tip, behaviourPaths, git, maxAgeMinut
  * @param {number} input.maxAgeMinutes Age limit for evidence with no commit.
  * @param {string[]} [input.expectedPersonas] Personas declared by the current config.
  * @param {boolean} [input.allowUnversioned] Accept evidence with no commit.
+ * @param {string[]} [input.requiredLayoutViewports] Viewport names a level 3 claim must cover.
  * @param {Date} [input.now] Clock, injectable for tests.
  * @returns {{ok: boolean, reasons: string[], warnings: string[]}} Verdict.
  */
@@ -172,6 +173,7 @@ export function assessEvidence({
   maxAgeMinutes,
   expectedPersonas = [],
   allowUnversioned = false,
+  requiredLayoutViewports = [],
   now = new Date(),
 }) {
   const reasons = [];
@@ -223,6 +225,7 @@ export function assessEvidence({
     if (missing.length > 0) {
       reasons.push(`declared persona(s) not covered: ${missing.join(', ')}`);
     }
+    reasons.push(...layoutCoverageProblems(evidence, requiredLayoutViewports));
   }
 
   const freshness = checkFreshness({ evidence, tip, behaviourPaths, git, maxAgeMinutes, allowUnversioned, now });
@@ -295,6 +298,7 @@ export function verifyEvidence({
       maxAgeMinutes,
       expectedPersonas,
       allowUnversioned,
+      requiredLayoutViewports: config.checks?.layout === false ? [] : (config.layout?.viewports ?? []).map((viewport) => viewport.name),
       now,
     });
     candidates.push({ file: candidateFile, ...verdict });
@@ -312,6 +316,39 @@ export function verifyEvidence({
  * @param {string} commit Full or partial hash.
  * @returns {string} First eight characters.
  */
+/**
+ * What is missing from the layout coverage a level 3 claim now includes.
+ *
+ * The layout check arrived in deep-smoke 0.2.0. Evidence written before it, or
+ * with `checks.layout` off, says nothing about how the pages hold up on a phone,
+ * so it cannot back a gate that is configured to require that.
+ *
+ * @param {Record<string, any>} evidence Parsed evidence.
+ * @param {string[]} required Viewport names the current configuration measures.
+ * @returns {string[]} Reasons the evidence falls short, empty when it does not.
+ */
+export function layoutCoverageProblems(evidence, required) {
+  if (required.length === 0) return [];
+  if (evidence.declared?.checks?.layout !== true || !evidence.declared?.layout) {
+    return [
+      'this crawl did not measure the layout (it ran with checks.layout off, or before deep-smoke 0.2.0), ' +
+        'and the current configuration requires it at level 3. Re-run the crawl.',
+    ];
+  }
+  const measured = new Set((evidence.declared.layout.viewports ?? []).map((viewport) => viewport.name));
+  const absent = required.filter((name) => !measured.has(name));
+  if (absent.length > 0) {
+    return [`this crawl did not measure the layout at ${absent.join(', ')}, which the current configuration requires. Re-run the crawl.`];
+  }
+  const short = evidence.results.filter(
+    (result) => !Array.isArray(result.layoutViewports) || required.some((name) => !result.layoutViewports.includes(name)),
+  );
+  if (short.length > 0) {
+    return [`${short.length} route(s) have no layout measurement at every required viewport (first: ${short[0].route}). Re-run the crawl.`];
+  }
+  return [];
+}
+
 function short(commit) {
   return String(commit).slice(0, 8);
 }

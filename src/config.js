@@ -104,6 +104,18 @@ export const DEFAULT_BEHAVIOUR_PATHS = [
   'package-lock.json',
 ];
 
+/**
+ * Widths at which every route's layout is measured: a phone, a tablet in
+ * portrait, a small laptop and a desktop. Four points, because most layouts
+ * break at a breakpoint, and these sit on either side of the common ones.
+ */
+export const DEFAULT_LAYOUT_VIEWPORTS = Object.freeze([
+  Object.freeze({ name: 'mobile', width: 375, height: 812 }),
+  Object.freeze({ name: 'tablet', width: 768, height: 1024 }),
+  Object.freeze({ name: 'laptop', width: 1024, height: 768 }),
+  Object.freeze({ name: 'desktop', width: 1440, height: 1000 }),
+]);
+
 /** @typedef {'none'|'form'|'storageState'|'module'} AuthStrategy */
 
 /**
@@ -117,6 +129,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   personas: null,
   protectedPrefixes: [],
   publicRoutes: [],
+  loginRoutes: [],
   maxRoutes: 100,
   budgetMs: 180_000,
   navigationTimeoutMs: 20_000,
@@ -124,6 +137,8 @@ export const DEFAULT_CONFIG = Object.freeze({
   settleMs: 250,
   readySelector: null,
   retryFailedRoutes: true,
+  navigationDelayMs: 0,
+  startupTimeoutMs: 30_000,
   checks: {
     pageExceptions: true,
     errorBoundaries: true,
@@ -132,6 +147,10 @@ export const DEFAULT_CONFIG = Object.freeze({
     brokenAssets: true,
     consoleErrors: true,
     authRedirects: true,
+    layout: true,
+  },
+  layout: {
+    viewports: DEFAULT_LAYOUT_VIEWPORTS,
   },
   errorBoundary: {
     texts: DEFAULT_ERROR_BOUNDARY_TEXTS,
@@ -164,6 +183,7 @@ export const DEFAULT_CONFIG = Object.freeze({
     headless: true,
     viewport: { width: 1366, height: 900 },
     launchArgs: [],
+    ignoreHTTPSErrors: false,
   },
 });
 
@@ -194,6 +214,60 @@ function mergeConfig(base, override) {
       : value;
   }
   return out;
+}
+
+/**
+ * Whether a value is a plain object, as opposed to an array, null or a scalar.
+ *
+ * @param {unknown} value Any value.
+ * @returns {boolean} True for `{...}`.
+ */
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/**
+ * Drops comment keys (those starting with `_`) inside every section, as the top
+ * level already does, so a note written next to a setting is never read as one.
+ *
+ * @param {Record<string, unknown>} fromFile Top-level user config, comments removed.
+ * @returns {Record<string, unknown>} Copy without nested comment keys.
+ */
+function withoutNestedComments(fromFile) {
+  return Object.fromEntries(
+    Object.entries(fromFile).map(([key, value]) => [
+      key,
+      isPlainObject(DEFAULT_CONFIG[key]) && isPlainObject(value)
+        ? Object.fromEntries(Object.entries(/** @type {Record<string, unknown>} */ (value)).filter(([inner]) => !inner.startsWith('_')))
+        : value,
+    ]),
+  );
+}
+
+/**
+ * Rejects a misspelt key inside a section such as `http` or `console`.
+ *
+ * Merging would otherwise keep the default and drop the typo without a word,
+ * which is exactly the silent no-op the top-level check exists to prevent:
+ * `http.thirdPartyIsFatall` would leave third-party failures ignored while its
+ * author believes they count. `checks` and `layout` keep their own messages.
+ *
+ * @param {Record<string, unknown>} fromUser User config without comment keys.
+ * @throws {ConfigError} On a key the section does not have.
+ */
+function rejectUnknownSectionKeys(fromUser) {
+  for (const [section, value] of Object.entries(fromUser)) {
+    if (section === 'checks' || section === 'layout') continue;
+    const defaults = DEFAULT_CONFIG[section];
+    if (!isPlainObject(defaults) || !isPlainObject(value)) continue;
+    const unknown = Object.keys(/** @type {Record<string, unknown>} */ (value)).filter((key) => !(key in defaults));
+    if (unknown.length > 0) {
+      throw new ConfigError(
+        `Unknown config key(s) in ${section}: ${unknown.map((key) => `${section}.${key}`).join(', ')}. ` +
+          `Known keys in ${section}: ${Object.keys(defaults).join(', ')}.`,
+      );
+    }
+  }
 }
 
 /**
@@ -302,7 +376,7 @@ export function validateConfig(config) {
       throw new ConfigError(`Invalid ${key}: expected a positive number, received ${JSON.stringify(config[key])}`);
     }
   }
-  for (const key of ['routes', 'ignoreRoutes', 'protectedPrefixes', 'publicRoutes']) {
+  for (const key of ['routes', 'ignoreRoutes', 'protectedPrefixes', 'publicRoutes', 'loginRoutes']) {
     if (!Array.isArray(config[key]) || config[key].some((entry) => typeof entry !== 'string')) {
       throw new ConfigError(`Invalid ${key}: expected an array of strings.`);
     }
@@ -326,6 +400,85 @@ export function validateConfig(config) {
   }
   if (config.routes.length === 0) {
     throw new ConfigError('Invalid routes: at least one seed route is required (for example ["/"]).');
+  }
+  if (!Number.isInteger(config.navigationDelayMs) || config.navigationDelayMs < 0 || config.navigationDelayMs > 60_000) {
+    throw new ConfigError(
+      `Invalid navigationDelayMs: expected a whole number of milliseconds from 0 to 60000, received ${JSON.stringify(config.navigationDelayMs)}`,
+    );
+  }
+  if (typeof config.startupTimeoutMs !== 'number' || !Number.isFinite(config.startupTimeoutMs) || config.startupTimeoutMs < 0) {
+    throw new ConfigError(
+      `Invalid startupTimeoutMs: expected 0 or more milliseconds, received ${JSON.stringify(config.startupTimeoutMs)}`,
+    );
+  }
+  if (typeof config.browser.ignoreHTTPSErrors !== 'boolean') {
+    throw new ConfigError(
+      `Invalid browser.ignoreHTTPSErrors: expected true or false, received ${JSON.stringify(config.browser.ignoreHTTPSErrors)}`,
+    );
+  }
+  validateLayout(config.layout);
+  validateLoginRoutes(config);
+}
+
+/**
+ * Validates the layout viewports.
+ *
+ * @param {Record<string, any>} layout The `layout` section.
+ * @returns {void}
+ * @throws {ConfigError} On an unknown key or a malformed viewport.
+ */
+function validateLayout(layout) {
+  if (!layout || typeof layout !== 'object' || Array.isArray(layout)) {
+    throw new ConfigError('Invalid layout: expected an object such as {"viewports": [...]}.');
+  }
+  const unknown = Object.keys(layout).filter((key) => !(key in DEFAULT_CONFIG.layout) && !key.startsWith('_'));
+  if (unknown.length > 0) {
+    throw new ConfigError(`Unknown layout key(s): ${unknown.join(', ')}. Known keys: viewports.`);
+  }
+  const { viewports } = layout;
+  if (!Array.isArray(viewports) || viewports.length === 0) {
+    throw new ConfigError('Invalid layout.viewports: expected at least one {"name", "width", "height"} entry.');
+  }
+  const names = new Set();
+  for (const [index, viewport] of viewports.entries()) {
+    const valid =
+      viewport && typeof viewport === 'object' &&
+      typeof viewport.name === 'string' && viewport.name.trim() !== '' &&
+      [viewport.width, viewport.height].every((side) => Number.isInteger(side) && side >= 200 && side <= 10_000);
+    if (!valid) {
+      throw new ConfigError(
+        `Invalid layout.viewports[${index}]: expected {"name": "mobile", "width": 375, "height": 812}, ` +
+          `with whole-number sides from 200 to 10000, received ${JSON.stringify(viewport)}`,
+      );
+    }
+    if (names.has(viewport.name)) {
+      throw new ConfigError(`Invalid layout.viewports: the name "${viewport.name}" is used twice.`);
+    }
+    names.add(viewport.name);
+  }
+}
+
+/**
+ * Validates sign-in routes against the protected area.
+ *
+ * When `/` is protected, every page is, the sign-in page included. Without a
+ * declared sign-in route the anonymous redirect could never leave the protected
+ * area, and every guard would be reported as broken.
+ *
+ * @param {Record<string, any>} config Merged configuration.
+ * @returns {void}
+ * @throws {ConfigError} When the declaration cannot be checked as written.
+ */
+function validateLoginRoutes(config) {
+  const isRoot = (entry) => entry.trim().replace(/\/+$/, '') === '';
+  if (config.loginRoutes.some(isRoot)) {
+    throw new ConfigError('Invalid loginRoutes: "/" would make every page a sign-in page. List the sign-in route itself, for example ["/login"].');
+  }
+  if (config.protectedPrefixes.some(isRoot) && config.loginRoutes.length === 0) {
+    throw new ConfigError(
+      'protectedPrefixes contains "/", so every page is protected, including the sign-in page. ' +
+        'Add the route(s) where signed-out visitors are sent to loginRoutes, for example "loginRoutes": ["/login"].',
+    );
   }
 }
 
@@ -371,8 +524,10 @@ export function loadConfig({ cwd = process.cwd(), configPath, overrides = {} } =
         'Keys starting with "_" are ignored and can be used for comments.',
     );
   }
+  const fromUser = withoutNestedComments(withoutComments);
+  rejectUnknownSectionKeys(fromUser);
 
-  const config = mergeConfig(mergeConfig(structuredClone(DEFAULT_CONFIG), withoutComments), overrides);
+  const config = mergeConfig(mergeConfig(structuredClone(DEFAULT_CONFIG), fromUser), overrides);
   if (config.baseUrl) config.baseUrl = normaliseBaseUrl(String(config.baseUrl));
   validateConfig(config);
 
